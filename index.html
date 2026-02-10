@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Battle Royale Mobile - v0.2.6 Sky Dive Fixed</title>
+    <style>
+        * { box-sizing: border-box; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+        body { margin: 0; padding: 0; background: #111; overflow: hidden; touch-action: none; position: fixed; width: 100%; height: 100%; }
+        canvas { display: block; touch-action: none; }
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+</head>
+<body>
+    <script>
+        const CONFIG = {
+            mapSize: 4000,
+            playerSpeed: 250,
+            botCount: 18,
+            zoneStartRadius: 2000,
+            bulletSpeed: 1000,
+            fireRate: 200,
+            miniMapRadius: 70,
+            aimSensitivity: 0.06,
+            startAmmo: 20,
+            houseCount: 15,
+            shootRange: 600,
+            landingDuration: 10000,
+            zonePhases: [
+                { target: 0.8, wait: 10, shrinkRate: 0.4 },
+                { target: 0.6, wait: 12, shrinkRate: 0.5 },
+                { target: 0.3, wait: 15, shrinkRate: 0.6 },
+                { target: 0.1, wait: 15, shrinkRate: 0.7 },
+                { target: 0.0, wait: 20, shrinkRate: 0.8 }
+            ]
+        };
+
+        const getTileKey = (num) => `tile_${num.toString().padStart(2, '0')}`;
+
+        class Joystick {
+            constructor(scene, x, y) {
+                this.scene = scene;
+                this.baseX = x; this.baseY = y;
+                this.vector = { x: 0, y: 0 };
+                this.active = false;
+                this.touchId = null;
+                this.base = scene.add.circle(x, y, 60, 0x000000, 0.3).setScrollFactor(0).setDepth(2000).setStrokeStyle(2, 0xffffff, 0.5);
+                this.thumb = scene.add.circle(x, y, 30, 0xffffff, 0.5).setScrollFactor(0).setDepth(2001);
+                this.zone = scene.add.zone(x, y, 250, 250).setScrollFactor(0).setInteractive();
+                this.zone.on('pointerdown', p => { this.active = true; this.touchId = p.id; this.update(p); });
+                scene.input.on('pointermove', p => { if(this.active && p.id === this.touchId) this.update(p); });
+                scene.input.on('pointerup', p => { if(p.id === this.touchId) this.reset(); });
+            }
+            update(pointer) {
+                let dx = pointer.x - this.baseX;
+                let dy = pointer.y - this.baseY;
+                let dist = Math.min(Math.sqrt(dx*dx + dy*dy), 60);
+                let angle = Math.atan2(dy, dx);
+                this.thumb.x = this.baseX + Math.cos(angle) * dist;
+                this.thumb.y = this.baseY + Math.sin(angle) * dist;
+                this.vector = { x: Math.cos(angle) * (dist/60), y: Math.sin(angle) * (dist/60) };
+            }
+            reset() { this.active = false; this.touchId = null; this.thumb.x = this.baseX; this.thumb.y = this.baseY; this.vector = { x: 0, y: 0 }; }
+        }
+
+        class MenuScene extends Phaser.Scene {
+            constructor() { super('Menu'); }
+            create() {
+                const { width, height } = this.scale;
+                this.add.rectangle(width/2, height/2, width, height, 0x1a1a1a);
+                this.add.text(width/2, height/2 - 100, 'BATTLE ROYALE\nMOBILE', {
+                    fontSize: '64px', fontStyle: 'bold', fill: '#fff', align: 'center', stroke: '#2ecc71', strokeThickness: 4
+                }).setOrigin(0.5);
+                let btn = this.add.rectangle(width/2, height/2 + 50, 280, 70, 0x2ecc71).setInteractive();
+                this.add.text(width/2, height/2 + 50, 'START GAME', { fontSize: '32px', fill: '#fff', fontStyle: 'bold' }).setOrigin(0.5);
+                btn.on('pointerdown', () => this.scene.start('Game'));
+            }
+        }
+
+        class BattleRoyaleScene extends Phaser.Scene {
+            constructor() { super('Game'); }
+
+            preload() {
+                // Lade-Fehler abfangen, damit das Spiel nicht stoppt
+                this.load.on('loaderror', (file) => { console.log("Fehler beim Laden von: " + file.key); });
+
+                const tiles = [1, 61, 62, 63, 88, 89, 90, 115, 116, 117];
+                tiles.forEach(n => this.load.image(getTileKey(n), `PNG/Tiles/tile_${n.toString().padStart(2, '0')}.png`));
+                
+                const skins = ['soldier1', 'manBlue', 'manBrown', 'survivor1', 'hitman1', 'zombie1'];
+                skins.forEach(s => {
+                    let folderBase = s.replace(/[0-9]/g, '');
+                    let folder = folderBase.charAt(0).toUpperCase() + folderBase.slice(1);
+                    this.load.image(s, `PNG/${folder} 1/${s}_gun.png`);
+                });
+                
+                this.load.image('bullet', 'PNG/weapon_gun.png');
+                this.load.image('parachute', 'PNG/parachute.png'); 
+                this.load.image('medikit', 'PNG/Tiles/tile_116.png');
+            }
+
+            create() {
+                this.physics.world.setBounds(0, 0, CONFIG.mapSize, CONFIG.mapSize);
+                this.killCount = 0;
+                this.aliveCount = CONFIG.botCount + 1;
+                this.isGameOver = false;
+                this.isLanding = true; 
+                this.landingTimer = 0;
+
+                this.currentPhaseIdx = 0;
+                this.zoneState = 'waiting';
+                this.zoneTimer = CONFIG.zonePhases[0].wait;
+                this.zone = { x: CONFIG.mapSize/2, y: CONFIG.mapSize/2, radius: CONFIG.zoneStartRadius };
+
+                this.bg = this.add.tileSprite(CONFIG.mapSize/2, CONFIG.mapSize/2, CONFIG.mapSize, CONFIG.mapSize, getTileKey(1)).setDepth(0);
+                this.bg.setAlpha(0.1).setTint(0xeeeeee);
+
+                this.walls = this.physics.add.staticGroup();
+                this.bullets = this.physics.add.group();
+                this.bots = this.physics.add.group();
+                this.loots = this.physics.add.group();
+                this.meds = this.physics.add.group();
+                this.parachutes = this.add.group();
+
+                this.createHouses();
+
+                let pSpawn = this.getSafeLocationInZone(this.zone.radius * 0.9);
+                this.player = this.physics.add.sprite(pSpawn.x, pSpawn.y, 'soldier1');
+                this.player.setCollideWorldBounds(true).setDepth(100).setCircle(20, 15, 15);
+                this.player.setData({ health: 100, ammo: CONFIG.startAmmo });
+                this.player.customID = "player_main";
+
+                this.spawnBots();
+
+                this.zoneGraphics = this.add.graphics().setDepth(50);
+                this.hpGraphics = this.add.graphics().setDepth(150);
+
+                this.setupUI();
+
+                this.cameras.main.startFollow(this.player, true, 0.1, 0.1);
+                this.cameras.main.setBounds(0, 0, CONFIG.mapSize, CONFIG.mapSize);
+
+                // UI Kamera Setup korrigiert
+                this.uiCam = this.cameras.add(0, 0, window.innerWidth, window.innerHeight);
+                this.cameras.main.ignore([this.hud, this.mmG, this.mmBg, this.joyLeft.base, this.joyLeft.thumb, this.joyRight.base, this.joyRight.thumb, this.zoneNotify]);
+                this.uiCam.ignore([this.bg, this.walls, this.bullets, this.bots, this.player, this.zoneGraphics, this.loots, this.hpGraphics, this.meds, this.parachutes]);
+
+                this.physics.add.collider(this.player, this.walls);
+                this.physics.add.collider(this.bots, this.walls);
+                this.physics.add.collider(this.bullets, this.walls, (b) => b.destroy());
+                this.physics.add.overlap(this.player, this.loots, (p, l) => this.collectLoot(l));
+                this.physics.add.overlap(this.player, this.meds, (p, m) => this.collectMed(m));
+
+                this.lastFired = 0;
+            }
+
+            getSafeLocationInZone(maxRadius) {
+                let x, y, safe = false;
+                while(!safe) {
+                    const angle = Math.random() * Math.PI * 2;
+                    const r = Math.sqrt(Math.random()) * maxRadius;
+                    x = this.zone.x + Math.cos(angle) * r;
+                    y = this.zone.y + Math.sin(angle) * r;
+                    let overlapping = this.walls.getChildren().some(wall => Phaser.Math.Distance.Between(x, y, wall.x, wall.y) < 100);
+                    if(!overlapping) safe = true;
+                }
+                return {x, y};
+            }
+
+            createHouses() {
+                for(let i=0; i < CONFIG.houseCount; i++) {
+                    let hx = Phaser.Math.Between(500, CONFIG.mapSize - 500);
+                    let hy = Phaser.Math.Between(500, CONFIG.mapSize - 500);
+                    this.buildRoom(hx, hy);
+                    this.spawnAmmoLoot(hx, hy);
+                    if(Math.random() > 0.4) this.spawnMedikit(hx + 32, hy - 32);
+                }
+                this.walls.getChildren().forEach(w => w.setAlpha(0.1));
+            }
+
+            spawnAmmoLoot(x, y) {
+                let loot = this.loots.create(x, y, 'bullet').setTint(0xFFD700).setScale(1.2).setAlpha(0.1);
+                loot.ammoValue = 10;
+            }
+
+            spawnMedikit(x, y) {
+                let med = this.meds.create(x, y, 'bullet').setTint(0x2ecc71).setScale(1.5).setAlpha(0.1);
+                med.healValue = 50;
+            }
+
+            collectLoot(loot) { if(!this.isLanding) { this.player.data.values.ammo += loot.ammoValue; loot.destroy(); } }
+            collectMed(med) { if(!this.isLanding) { this.player.data.values.health = Math.min(100, this.player.data.values.health + med.healValue); med.destroy(); } }
+
+            setupUI() {
+                this.hud = this.add.container(0, 0).setDepth(3000);
+                this.hpFill = this.add.rectangle(window.innerWidth - 218, 32, 180, 20, 0x2ecc71).setOrigin(0);
+                this.statsTxt = this.add.text(window.innerWidth - 220, 60, '', { fontSize: '18px', fontStyle: 'bold', fill: '#fff' });
+                this.hud.add([this.add.rectangle(window.innerWidth - 220, 30, 184, 24, 0x000, 0.6).setOrigin(0), this.hpFill, this.statsTxt]);
+
+                this.zoneNotify = this.add.text(window.innerWidth / 2, 80, '', {
+                    fontSize: '28px', fontStyle: 'bold', fill: '#ff4757', align: 'center', stroke: '#000', strokeThickness: 4
+                }).setOrigin(0.5).setScrollFactor(0).setDepth(3005);
+                
+                this.mmCenter = { x: 90, y: 90 };
+                this.mmBg = this.add.circle(this.mmCenter.x, this.mmCenter.y, CONFIG.miniMapRadius, 0x000000, 0.5).setStrokeStyle(2, 0xffffff).setDepth(3000);
+                this.mmG = this.add.graphics().setDepth(3001);
+                let maskShape = this.make.graphics().fillCircle(this.mmCenter.x, this.mmCenter.y, CONFIG.miniMapRadius);
+                this.mmG.setMask(maskShape.createGeometryMask());
+
+                this.joyLeft = new Joystick(this, 110, window.innerHeight - 110);
+                this.joyRight = new Joystick(this, window.innerWidth - 110, window.innerHeight - 110);
+            }
+
+            tickZoneTimer() {
+                if (this.isGameOver || this.isLanding) return;
+                if (this.zoneState === 'waiting') {
+                    this.zoneTimer--;
+                    if (this.zoneTimer <= 0) {
+                        this.zoneState = 'shrinking';
+                        this.cameras.main.shake(500, 0.005);
+                    }
+                }
+            }
+
+            update(time, delta) {
+                if(this.isGameOver || !this.player || !this.player.active) return;
+
+                if (this.isLanding) {
+                    this.handleLandingSequence(delta, time);
+                } else {
+                    this.handleStandardUpdate(time, delta);
+                }
+            }
+
+            handleLandingSequence(delta, time) {
+                this.landingTimer += delta;
+                let progress = Math.min(this.landingTimer / CONFIG.landingDuration, 1);
+
+                let currentAlpha = 0.1 + (progress * 0.9);
+                this.bg.setAlpha(currentAlpha);
+                this.walls.getChildren().forEach(w => w.setAlpha(currentAlpha));
+                this.loots.getChildren().forEach(l => l.setAlpha(currentAlpha));
+                this.meds.getChildren().forEach(m => m.setAlpha(currentAlpha));
+
+                if(this.joyLeft.active) {
+                    const rot = this.player.rotation + Math.PI/2; 
+                    const vx = this.joyLeft.vector.x * Math.cos(rot) - this.joyLeft.vector.y * Math.sin(rot);
+                    const vy = this.joyLeft.vector.x * Math.sin(rot) + this.joyLeft.vector.y * Math.cos(rot);
+                    this.player.setVelocity(vx * (CONFIG.playerSpeed * 0.4), vy * (CONFIG.playerSpeed * 0.4));
+                } else { this.player.setVelocity(0); }
+
+                if (this.landingTimer < 4000) {
+                    this.zoneNotify.setText("FREIER FALL");
+                } else if (this.landingTimer < 8500) {
+                    this.zoneNotify.setText("FALLSCHIRM OFFEN");
+                    this.manageParachutes(time);
+                } else {
+                    this.zoneNotify.setText("LANDEVORGANG...");
+                    this.manageParachutes(time);
+                }
+
+                if (this.landingTimer >= CONFIG.landingDuration) {
+                    this.isLanding = false;
+                    this.bg.clearTint();
+                    this.parachutes.clear(true, true);
+                    this.time.addEvent({ delay: 1000, callback: this.tickZoneTimer, callbackScope: this, loop: true });
+                }
+                this.updateUI();
+            }
+
+            manageParachutes(time) {
+                const units = [this.player, ...this.bots.getChildren()];
+                units.forEach(u => {
+                    if (!u.parachute) {
+                        // Prüfen ob Textur existiert, sonst Dummy-Rechteck
+                        if (this.textures.exists('parachute')) {
+                            u.parachute = this.add.sprite(u.x, u.y, 'parachute').setDepth(101).setScale(0.8);
+                        } else {
+                            u.parachute = this.add.rectangle(u.x, u.y, 40, 20, 0xffffff).setDepth(101);
+                        }
+                        u.parachute.setOrigin(0.5, 1); 
+                        this.parachutes.add(u.parachute);
+                    }
+                    u.parachute.x = u.x;
+                    u.parachute.y = u.y - 15;
+                    u.parachute.rotation = Math.sin(time / 200) * 0.15;
+                });
+            }
+
+            handleStandardUpdate(time, delta) {
+                this.hpGraphics.clear();
+                this.bots.getChildren().forEach(bot => {
+                    if(bot.active) {
+                        let h = bot.data.get('health');
+                        this.hpGraphics.fillStyle(0xff0000).fillRect(bot.x - 25, bot.y - 45, 50, 6);
+                        this.hpGraphics.fillStyle(0x2ecc71).fillRect(bot.x - 25, bot.y - 45, 50 * (h/100), 6);
+                    }
+                });
+
+                if(this.joyRight.active) {
+                    this.player.rotation += this.joyRight.vector.x * CONFIG.aimSensitivity;
+                    let hasTarget = this.bots.getChildren().some(bot => 
+                        bot.active && Phaser.Math.Distance.Between(this.player.x, this.player.y, bot.x, bot.y) < CONFIG.shootRange
+                    );
+                    if(hasTarget && time > this.lastFired && this.player.data.values.ammo > 0) {
+                        this.fire(this.player, this.player.rotation);
+                        this.player.data.values.ammo--;
+                        this.lastFired = time + CONFIG.fireRate;
+                    }
+                }
+
+                const camRotation = -this.player.rotation - Math.PI/2;
+                this.cameras.main.setRotation(camRotation);
+
+                if(this.joyLeft.active) {
+                    const rot = this.player.rotation + Math.PI/2; 
+                    const vx = this.joyLeft.vector.x * Math.cos(rot) - this.joyLeft.vector.y * Math.sin(rot);
+                    const vy = this.joyLeft.vector.x * Math.sin(rot) + this.joyLeft.vector.y * Math.cos(rot);
+                    this.player.setVelocity(vx * CONFIG.playerSpeed, vy * CONFIG.playerSpeed);
+                } else { this.player.setVelocity(0); }
+
+                this.processBots(time);
+                this.processZone(delta);
+                this.updateUI();
+            }
+
+            fire(shooter, angle) {
+                let b = this.bullets.get(shooter.x, shooter.y, 'bullet');
+                if(b) {
+                    b.setActive(true).setVisible(true).setDepth(95).setRotation(angle);
+                    this.physics.add.existing(b);
+                    b.shooterID = shooter.customID;
+                    b.body.setCircle(10);
+                    this.physics.velocityFromRotation(angle, CONFIG.bulletSpeed, b.body.velocity);
+                    this.time.delayedCall(800, () => { if(b && b.active) b.destroy(); });
+                }
+            }
+
+            processZone(delta) {
+                const phase = CONFIG.zonePhases[this.currentPhaseIdx];
+                const targetRadius = CONFIG.mapSize * phase.target;
+                if (this.zoneState === 'shrinking') {
+                    if (this.zone.radius > targetRadius) {
+                        this.zone.radius -= phase.shrinkRate * (delta / 16);
+                    } else if (this.currentPhaseIdx < CONFIG.zonePhases.length - 1) {
+                        this.currentPhaseIdx++;
+                        this.zoneState = 'waiting';
+                        this.zoneTimer = CONFIG.zonePhases[this.currentPhaseIdx].wait;
+                    }
+                }
+                [this.player, ...this.bots.getChildren()].forEach(unit => {
+                    if(unit && unit.active && Phaser.Math.Distance.Between(unit.x, unit.y, this.zone.x, this.zone.y) > this.zone.radius) {
+                        let h = (unit === this.player) ? unit.data.values.health : unit.data.get('health');
+                        h -= 0.3;
+                        if(unit === this.player) {
+                            unit.data.values.health = h;
+                            this.cameras.main.shake(100, 0.002);
+                        } else { unit.data.set('health', h); }
+                        if(h <= 0) this.killActor(unit, "zone");
+                    }
+                });
+                this.zoneGraphics.clear().lineStyle(15, 0xff0000, 0.5).strokeCircle(this.zone.x, this.zone.y, this.zone.radius);
+            }
+
+            updateUI() {
+                if(!this.player || !this.player.active) return;
+                const d = this.player.data.values;
+                this.hpFill.width = Math.max(0, 180 * (d.health / 100));
+                this.statsTxt.setText(`ALIVE: ${this.aliveCount} | KILLS: ${this.killCount}\nAMMO: ${Math.floor(d.ammo)}`);
+
+                if (!this.isLanding) {
+                    if (this.zoneState === 'waiting') {
+                        this.zoneNotify.setText(`PHASE ${this.currentPhaseIdx + 1}\nSCHRUMPFT IN: ${this.zoneTimer}s`);
+                    } else {
+                        this.zoneNotify.setText(`ACHTUNG!\nZONE SCHRUMPFT!`);
+                    }
+                }
+
+                this.mmG.clear();
+                const px = this.player.x, py = this.player.y, scale = 0.08, pRot = this.player.rotation + Math.PI/2;
+                const toMM = (wx, wy) => {
+                    let dx = wx - px, dy = wy - py;
+                    let rdx = dx * Math.cos(pRot) + dy * Math.sin(pRot);
+                    let rdy = -dx * Math.sin(pRot) + dy * Math.cos(pRot);
+                    return { x: this.mmCenter.x + rdx * scale, y: this.mmCenter.y + rdy * scale };
+                };
+                let zPos = toMM(this.zone.x, this.zone.y);
+                this.mmG.lineStyle(2, 0xff0000).strokeCircle(zPos.x, zPos.y, this.zone.radius * scale);
+                this.bots.getChildren().forEach(b => {
+                    if(b.active) {
+                        let pos = toMM(b.x, b.y);
+                        if(Phaser.Math.Distance.Between(pos.x, pos.y, this.mmCenter.x, this.mmCenter.y) < CONFIG.miniMapRadius)
+                            this.mmG.fillStyle(0xff0000).fillPoint(pos.x, pos.y, 4);
+                    }
+                });
+                this.mmG.fillStyle(0xffffff).fillTriangle(this.mmCenter.x, this.mmCenter.y-5, this.mmCenter.x-4, this.mmCenter.y+4, this.mmCenter.x+4, this.mmCenter.y+4);
+            }
+
+            killActor(target, killerID) {
+                if(!target || !target.active) return;
+                if(target.customID === "player_main") {
+                    this.isGameOver = true;
+                    this.showEndScreen("NIEDERLAGE", 0xff4757);
+                } else {
+                    if(killerID === "player_main") this.killCount++;
+                    this.aliveCount--;
+                    if(target.parachute) target.parachute.destroy();
+                    target.destroy();
+                    if(this.aliveCount <= 1 && !this.isGameOver) {
+                         this.isGameOver = true;
+                         this.showEndScreen("SIEG!", 0x2ecc71);
+                    }
+                }
+            }
+
+            showEndScreen(text, color) {
+                const { width, height } = this.scale;
+                this.add.rectangle(width/2, height/2, width, height, 0x000, 0.8).setDepth(4000).setScrollFactor(0);
+                this.add.text(width/2, height/2 - 80, text, { fontSize: '80px', fill: '#' + color.toString(16) }).setOrigin(0.5).setDepth(4001).setScrollFactor(0);
+                let btn = this.add.rectangle(width/2, height/2 + 50, 300, 60, 0xffffff).setDepth(4001).setInteractive().setScrollFactor(0);
+                this.add.text(width/2, height/2 + 50, 'HAUPTMENÜ', { fontSize: '28px', fill: '#000' }).setOrigin(0.5).setDepth(4002).setScrollFactor(0);
+                btn.on('pointerdown', () => this.scene.start('Menu'));
+            }
+
+            processBots(time) {
+                this.bots.getChildren().forEach(bot => {
+                    if(!bot.active) return;
+                    let targets = [this.player, ...this.bots.getChildren().filter(b => b !== bot && b.active)];
+                    let nearest = null, minDist = 600;
+                    targets.forEach(t => {
+                        if(t && t.active) {
+                            let d = Phaser.Math.Distance.Between(bot.x, bot.y, t.x, t.y);
+                            if(d < minDist) { minDist = d; nearest = t; }
+                        }
+                    });
+                    if(nearest) {
+                        bot.rotation = Phaser.Math.Angle.Between(bot.x, bot.y, nearest.x, nearest.y);
+                        bot.setVelocity(0); 
+                        if(time > (bot.lastFired || 0)) {
+                            this.fire(bot, bot.rotation);
+                            bot.lastFired = time + 1200;
+                        }
+                    } else {
+                        let angle = Phaser.Math.Angle.Between(bot.x, bot.y, this.zone.x, this.zone.y);
+                        this.physics.velocityFromRotation(angle, 150, bot.body.velocity);
+                        bot.rotation = angle;
+                    }
+                });
+            }
+
+            buildRoom(x, y) {
+                const wallSize = 64; const size = 3;
+                for(let i = -size; i <= size; i++) {
+                    for(let j = -size; j <= size; j++) {
+                        let tx = x + (i * wallSize); let ty = y + (j * wallSize);
+                        let key = null;
+                        if(i === -size && j === -size) key = getTileKey(61);
+                        else if(i === size && j === -size) key = getTileKey(63);
+                        else if(i === -size && j === size) key = getTileKey(115);
+                        else if(i === size && j === size) key = getTileKey(117);
+                        else if(j === -size && i !== 0) key = getTileKey(62);
+                        else if(j === size) key = getTileKey(116);
+                        else if(i === -size) key = getTileKey(88);
+                        else if(i === size) key = getTileKey(90);
+                        if(key) this.walls.create(tx, ty, key).refreshBody();
+                    }
+                }
+            }
+
+            spawnBots() {
+                const skins = ['manBlue', 'manBrown', 'survivor1', 'hitman1', 'zombie1'];
+                for(let i=0; i<CONFIG.botCount; i++) {
+                    let spawn = this.getSafeLocationInZone(this.zone.radius * 0.9);
+                    let b = this.bots.create(spawn.x, spawn.y, skins[i % skins.length]);
+                    b.setData({ health: 100 }).setCollideWorldBounds(true).setCircle(20, 15, 15).customID = "bot_" + i;
+                    b.setDepth(100);
+                }
+            }
+        }
+
+        new Phaser.Game({
+            type: Phaser.AUTO, width: window.innerWidth, height: window.innerHeight,
+            physics: { default: 'arcade', arcade: { gravity: { y: 0 }, debug: false } },
+            input: { activePointers: 3 }, scene: [MenuScene, BattleRoyaleScene]
+        });
+    </script>
+</body>
+</html>
